@@ -1,3 +1,10 @@
+-- The finished script on GitHub. Auto reload starts it again from here.
+local SCRIPT_URL = "https://raw.githubusercontent.com/frits2800/18564148/refs/heads/main/larp"
+
+if not game:IsLoaded() then
+	game.Loaded:Wait() -- after a rejoin this starts before the game is ready
+end
+
 local PUSL = loadstring(game:HttpGet("https://secure.pandauth.com/pv4/lib"))()
 if not PUSL or type(PUSL.configure) ~= "function" then
 	return warn("[Panda] Library failed to initialize.")
@@ -8,14 +15,16 @@ PUSL.configure({
 })
 
 local Players = game:GetService("Players")
+local GuiService = game:GetService("GuiService")
+local HttpService = game:GetService("HttpService")
 local Lighting = game:GetService("Lighting")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local TeleportService = game:GetService("TeleportService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
-local VirtualUser = game:GetService("VirtualUser")
 
-local Remotes = ReplicatedStorage:WaitForChild("LarpRemotes")
+local Remotes = ReplicatedStorage:WaitForChild("LarpRemotes") -- in any other game the script just waits here
 local Spin = Remotes:WaitForChild("Spin")
 local Action = Remotes:WaitForChild("Action")
 local Clout = Remotes:WaitForChild("Clout")
@@ -23,7 +32,90 @@ local BattleQ = ReplicatedStorage:WaitForChild("LarpBattleQ")
 
 local SCALE = 1 -- size of the whole menu, so 1.25 is 25% bigger
 local MAX_AMOUNT = "max" -- what gets sent when Max is picked on the Upgrades tab
-local KEY_FILE = "AutoLarpKey.txt" -- a working key is saved here, in the executor's workspace folder
+
+-- Files in the executor's workspace folder
+local KEY_FILE = "AutoLarpKey.txt" -- the last key that worked
+local SETTINGS_FILE = "AutoLarpSettings-" .. Players.LocalPlayer.UserId .. ".json" -- one for each account
+
+local connections = {} -- cut when the menu closes
+
+local function connect(signal, callback)
+	table.insert(connections, signal:Connect(callback))
+end
+
+-- Saved settings. saveSettings writes them after every change, and they win over the starting values below.
+local settings = { features = {} }
+if isfile and isfile(SETTINGS_FILE) then
+	local ok, saved = pcall(function()
+		local data = HttpService:JSONDecode(readfile(SETTINGS_FILE))
+		return data.features and data -- without features the file is damaged
+	end)
+	settings = ok and saved or settings
+end
+
+-- Auto reload. The executor keeps this code and runs it after the next join, however you left.
+-- It does nothing in a different game or while Auto reload is switched off.
+local RELOAD = string.format(
+	"if not game:IsLoaded() then game.Loaded:Wait() end "
+		.. "local read, on = pcall(function() "
+		.. "return game:GetService('HttpService'):JSONDecode(readfile(%q)).features['Auto reload'].enabled end) "
+		.. "if game.GameId == %d and (on or not read) then for _ = 1, 20 do "
+		.. "if pcall(function() loadstring(game:HttpGet(%q))() end) then break end "
+		.. "task.wait(5) end end",
+	SETTINGS_FILE, game.GameId, SCRIPT_URL
+)
+local queueOnTeleport = queue_on_teleport or queueonteleport -- hands code to the executor for the next join
+local seesKicks = false -- whether the executor lets the script notice a kick
+local disconnected = false
+
+local autoReload = {
+	name = "Auto reload",
+	enabled = true,
+	note = function()
+		if not queueOnTeleport then
+			return "Your executor can't do this, use autoexec"
+		end
+		return seesKicks and "Loads again after a kick or rejoin" or "Loads again when you rejoin"
+	end,
+}
+
+-- Gets the reload ready, once for each server
+local function queueReload()
+	local player = Players.LocalPlayer
+	if queueOnTeleport and not player:GetAttribute("AutoLarpQueued") then
+		player:SetAttribute("AutoLarpQueued", true)
+		queueOnTeleport(RELOAD)
+	end
+end
+
+-- Runs each time Roblox shows an error, but only acts on a kick or a lost connection
+local function onError()
+	if disconnected or GuiService:GetErrorType() ~= Enum.ConnectionError.DisconnectErrors then
+		return
+	end
+	disconnected = true
+
+	-- If you joined from another device, rejoining here would throw you out there
+	local code = GuiService:GetErrorCode()
+	if code == Enum.ConnectionError.DisconnectDuplicatePlayer or code == Enum.ConnectionError.DisconnectEvicted then
+		return
+	end
+
+	queueReload()
+	task.wait(10) -- Roblox's own Reconnect button waits this long too
+	while autoReload.enabled do
+		pcall(function()
+			TeleportService:Teleport(game.PlaceId)
+		end)
+		task.wait(30) -- still here, so that try didn't work
+	end
+end
+
+connect(Players.LocalPlayer.OnTeleport, queueReload) -- the game is about to move you to another server
+seesKicks = pcall(function()
+	connect(GuiService.ErrorMessageChanged, onError) -- some executors aren't allowed to use this
+	task.spawn(onError) -- in case it happened before the script started
+end)
 
 local UPGRADES = {
 	"Content", "Dropship", "MemeCoin", "Podcast", "NftDrop", "Course", "Exchange",
@@ -46,10 +138,11 @@ local INSTA_POST = { caption = 1, frame = 3 }
 local battleId = "ffa8f9b9" -- replaced by the newest ID the server sends
 local battleState = "idle" -- idle, queue, found or match; assumed idle until the server says otherwise
 local lastQueue = 0
-local hideBattle = false
-local amount: number | string = 1
-local chosen: { [string]: boolean? } = {} -- upgrades picked on the Upgrades tab
-local nudges = 0 -- times Anti AFK has stopped you going idle
+local hideBattle = settings.hideBattle == true
+local amount = settings.amount or 1
+local chosen = settings.chosen or {} -- upgrades picked on the Upgrades tab
+local openTab = settings.openTab or 1
+local collapsed = settings.collapsed == true
 
 -- Menu buttons. isOn() says whether one is lit up, click() runs when it is pressed.
 local hideButton = {
@@ -75,7 +168,7 @@ local function amountButton(name, value)
 end
 
 local function allChosen()
-	for _, id in UPGRADES do
+	for _, id in ipairs(UPGRADES) do
 		if not chosen[id] then
 			return false
 		end
@@ -89,13 +182,13 @@ local upgradeButtons = {
 		isOn = allChosen,
 		click = function()
 			local choose = not allChosen()
-			for _, id in UPGRADES do
+			for _, id in ipairs(UPGRADES) do
 				chosen[id] = choose or nil
 			end
 		end,
 	},
 }
-for _, id in UPGRADES do
+for _, id in ipairs(UPGRADES) do
 	table.insert(upgradeButtons, {
 		name = id:gsub("(%l)(%u)", "%1 %2"), -- MoonBase becomes Moon Base
 		isOn = function()
@@ -110,10 +203,9 @@ end
 -- Each tab lists its features. interval is the starting time in seconds.
 -- min, max and step control the slider. Add enabled = true to start a feature switched on.
 -- keepRunning, if present, keeps a switched-off feature going until it returns false.
--- cooldown = true stops switching a feature off and on again from running it early.
--- A feature with an event instead of an interval runs each time the event fires. It has no
--- slider, and note() gives the text under its name.
-local tabs: { any } = {
+-- cooldown = true stops a feature from running early after a reload or after switching it off and on.
+-- A feature without an interval has no slider, and note() gives the text under its name.
+local tabs = {
 	{
 		name = "Wheel",
 		features = {
@@ -132,7 +224,7 @@ local tabs: { any } = {
 			{
 				name = "Auto battle",
 				label = "Taps every",
-				interval = 0.1, min = 0.005, max = 0.5, step = 0.001,
+				interval = 0.1, min = 0.05, max = 0.5, step = 0.01,
 				buttons = { hideButton },
 				keepRunning = function()
 					return battleState ~= "idle"
@@ -207,24 +299,51 @@ local tabs: { any } = {
 		},
 	},
 	{
-		name = "Anti AFK",
-		features = {
-			{
-				name = "Anti AFK",
-				enabled = true,
-				event = Players.LocalPlayer.Idled, -- fires after 2 minutes without input, the kick is at 20
-				note = function()
-					return nudges == 0 and "Stops the 20 minute idle kick" or "Kept you active " .. nudges .. "x so far"
-				end,
-				run = function()
-					VirtualUser:CaptureController()
-					VirtualUser:ClickButton2(Vector2.zero) -- right click in the corner of the screen
-					nudges += 1
-				end,
-			},
-		},
+		name = "Reload",
+		features = { autoReload },
 	},
 }
+
+-- Put every feature back the way it was saved
+for _, tab in ipairs(tabs) do
+	for _, feature in ipairs(tab.features) do
+		local saved = settings.features[feature.name]
+		if saved then
+			feature.enabled = saved.enabled
+			feature.ranAt = saved.ranAt
+			if feature.interval and saved.interval then
+				feature.interval = math.clamp(saved.interval, feature.min, feature.max)
+			end
+		end
+	end
+end
+
+-- Runs after every change, so you can leave at any moment without losing anything
+local function saveSettings()
+	if not writefile then
+		return
+	end
+
+	local features = {}
+	for _, tab in ipairs(tabs) do
+		for _, feature in ipairs(tab.features) do
+			features[feature.name] = {
+				enabled = feature.enabled == true,
+				interval = feature.interval,
+				ranAt = feature.ranAt,
+			}
+		end
+	end
+	local text = HttpService:JSONEncode({
+		features = features,
+		hideBattle = hideBattle,
+		amount = amount,
+		chosen = chosen,
+		openTab = openTab,
+		collapsed = collapsed,
+	})
+	task.spawn(writefile, SETTINGS_FILE, text) -- spawned, so a failed save can't stop the menu
+end
 
 local COLORS = {
 	panel = Color3.fromRGB(20, 19, 17),
@@ -252,18 +371,12 @@ local WIDTH, HEADER, SIDEBAR, PAD = 520, 58, 120, 14
 local TAB, TAB_GAP, CARD, SHORT_CARD, CARD_GAP = 42, 6, 88, 68, 10
 
 -- Helpers
-local connections = {}
-
-local function connect(signal, callback)
-	table.insert(connections, signal:Connect(callback))
-end
-
 local function create(class, parent, props)
 	local object = Instance.new(class)
 	if object:IsA("GuiObject") then
 		object.BorderSizePixel = 0
 	end
-	for key, value in props do
+	for key, value in pairs(props) do
 		object[key] = value
 	end
 	object.Parent = parent
@@ -297,12 +410,12 @@ local function addButtons(parent, items, style, place)
 	local objects = {}
 
 	local function refresh()
-		for index, item in items do
+		for index, item in ipairs(items) do
 			tween(objects[index], item.isOn() and style.on or style.off)
 		end
 	end
 
-	for index, item in items do
+	for index, item in ipairs(items) do
 		local position, size = place(index)
 		objects[index] = createButton(parent, {
 			Font = Enum.Font.BuilderSansMedium,
@@ -315,6 +428,7 @@ local function addButtons(parent, items, style, place)
 		objects[index].Activated:Connect(function()
 			item.click()
 			refresh()
+			saveSettings()
 		end)
 	end
 
@@ -344,15 +458,25 @@ end)
 
 connect(UserInputService.InputEnded, function(input)
 	if input == dragInput or input.UserInputType == Enum.UserInputType.MouseButton1 then
+		if dragMove then
+			saveSettings() -- a slider may have moved
+		end
 		dragInput, dragMove = nil, nil
 	end
 end)
 
 -- Window
+
+-- Closes a menu on purpose. Without the mark it would reload itself.
+local function closeMenu(menu)
+	menu:SetAttribute("Closed", true)
+	menu:Destroy()
+end
+
 local playerGui = Players.LocalPlayer:WaitForChild("PlayerGui")
 local oldMenu = playerGui:FindFirstChild("AutoLarpMenu")
 if oldMenu then
-	oldMenu:Destroy()
+	closeMenu(oldMenu)
 end
 
 local gui = create("ScreenGui", playerGui, {
@@ -362,8 +486,12 @@ local gui = create("ScreenGui", playerGui, {
 	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 })
 gui.Destroying:Connect(function()
-	for _, connection in connections do
+	for _, connection in ipairs(connections) do
 		connection:Disconnect()
+	end
+	if autoReload.enabled and not disconnected and not gui:GetAttribute("Closed") then
+		task.wait(5) -- the game deleted the menu, so give it a moment and bring it back
+		loadstring(RELOAD)()
 	end
 end)
 
@@ -523,27 +651,34 @@ local function unlock()
 	end)
 
 	say("Enter your key to open the menu")
-	if box.Text ~= "" then
-		task.spawn(submit) -- try the key saved last time
-	end
 
+	-- Try the key saved last time. After a reload there may be nobody to press Continue,
+	-- so if Panda can't be reached it keeps trying.
+	local savedKey, nextTry = box.Text, 0
 	while unlocked == nil and gui.Parent do
+		if savedKey ~= "" and box.Text == savedKey and os.clock() >= nextTry then
+			nextTry = os.clock() + 15
+			task.spawn(submit)
+		end
 		task.wait()
 	end
 	window:Destroy()
-	return unlocked
+	return unlocked and gui.Parent ~= nil -- without gui a newer copy of the script has taken over
 end
 
 if not unlock() then
-	gui:Destroy()
+	closeMenu(gui)
 	return
 end
+queueReload() -- the key works, so from here on the script comes back however you leave
 
 -- Menu
+local openHeight = HEADER -- set by selectTab
+
 local panel, header, collapse = createWindow({
 	Position = UDim2.new(0, 24, 0.5, -180 * SCALE),
 	Size = UDim2.fromOffset(WIDTH, HEADER), -- selectTab opens it to full height
-}, "-")
+}, collapsed and "+" or "-")
 local status = createLabel(header, {
 	Position = UDim2.fromScale(0.5, 0),
 	Size = UDim2.new(0.5, -56, 1, 0),
@@ -551,9 +686,6 @@ local status = createLabel(header, {
 	TextSize = 17,
 	TextXAlignment = Enum.TextXAlignment.Right,
 })
-
-local collapsed = false
-local openHeight = HEADER -- set by selectTab
 
 local function resize()
 	tween(panel, { Size = UDim2.fromOffset(WIDTH, collapsed and HEADER or openHeight) })
@@ -563,14 +695,15 @@ collapse.Activated:Connect(function()
 	collapsed = not collapsed
 	collapse.Text = collapsed and "+" or "-"
 	resize()
+	saveSettings()
 end)
 
 -- Shows what is running in the title bar and as a gold dot on each tab
 local function updateRunning()
 	local total = 0
-	for _, tab in tabs do
+	for _, tab in ipairs(tabs) do
 		local running = 0
-		for _, feature in tab.features do
+		for _, feature in ipairs(tab.features) do
 			if feature.enabled then
 				running += 1
 			end
@@ -583,7 +716,8 @@ end
 
 -- Cards
 local function addCard(page, row, feature)
-	feature.lastRun = -math.huge
+	-- A cooldown carries on where it was before the reload
+	feature.lastRun = feature.ranAt and os.clock() - math.max(0, os.time() - feature.ranAt) or -math.huge
 
 	local card = create("Frame", page, {
 		BackgroundColor3 = COLORS.card,
@@ -701,6 +835,7 @@ local function addCard(page, row, feature)
 		end
 		showEnabled()
 		updateRunning()
+		saveSettings()
 	end)
 
 	onDrag(slider, function(startPosition)
@@ -717,12 +852,6 @@ local function addCard(page, row, feature)
 
 	if feature.interval then
 		showSlider()
-	else
-		connect(feature.event, function()
-			if feature.enabled then
-				feature.run()
-			end
-		end)
 	end
 	showEnabled()
 	feature.showTiming()
@@ -734,15 +863,18 @@ local pages = {}
 -- Height of a page's content, but never shorter than the list of tabs
 local function pageHeight(page)
 	local height = #tabs * (TAB + TAB_GAP) - TAB_GAP
-	for _, object in page:GetChildren() do
+	for _, object in ipairs(page:GetChildren()) do
 		height = math.max(height, object.Position.Y.Offset + object.Size.Y.Offset)
 	end
 	return height
 end
 
 local function selectTab(selected)
-	for _, tab in tabs do
+	for index, tab in ipairs(tabs) do
 		local isSelected = tab == selected
+		if isSelected then
+			openTab = index
+		end
 		pages[tab.name].Visible = isSelected
 		tween(tab.button, {
 			BackgroundTransparency = isSelected and 0 or 1,
@@ -753,7 +885,7 @@ local function selectTab(selected)
 	resize()
 end
 
-for index, tab in tabs do
+for index, tab in ipairs(tabs) do
 	tab.button = createButton(panel, {
 		BackgroundColor3 = COLORS.card,
 		BackgroundTransparency = 1,
@@ -784,7 +916,7 @@ for index, tab in tabs do
 	})
 	pages[tab.name] = page
 
-	for row, feature in tab.features do
+	for row, feature in ipairs(tab.features) do
 		addCard(page, row, feature)
 	end
 
@@ -800,6 +932,7 @@ for index, tab in tabs do
 
 	tab.button.Activated:Connect(function()
 		selectTab(tab)
+		saveSettings()
 	end)
 end
 
@@ -838,7 +971,7 @@ local function showBattle()
 end
 
 showBattle()
-selectTab(tabs[1])
+selectTab(tabs[openTab] or tabs[1])
 updateRunning()
 
 -- Search everything the server sends for an 8-character battle ID
@@ -846,7 +979,7 @@ local function findBattleId(value)
 	if type(value) == "string" and #value == 8 and value:match("^%x+$") then
 		return value
 	elseif type(value) == "table" then
-		for _, item in value do
+		for _, item in pairs(value) do
 			local id = findBattleId(item)
 			if id then
 				return id
@@ -868,9 +1001,13 @@ end)
 
 -- Run whatever is due and either switched on or still finishing
 connect(RunService.Heartbeat, function()
+	if disconnected then
+		return -- anything sent now gets lost, but would still count as done
+	end
+
 	local now = os.clock()
-	for _, tab in tabs do
-		for _, feature in tab.features do
+	for _, tab in ipairs(tabs) do
+		for _, feature in ipairs(tab.features) do
 			if feature.finishing and not feature.keepRunning() then
 				feature.finishing = false
 			end
@@ -878,6 +1015,10 @@ connect(RunService.Heartbeat, function()
 			if active and feature.interval and now - feature.lastRun >= feature.interval then
 				feature.lastRun = now
 				task.spawn(feature.run)
+				if feature.cooldown then
+					feature.ranAt = os.time() + 1 -- rounded up, so it's never early after a reload
+					saveSettings()
+				end
 			end
 			feature.showTiming()
 		end
@@ -898,7 +1039,7 @@ connect(RunService.PreRender, function()
 		return
 	end
 
-	for _, object in root:GetChildren() do
+	for _, object in ipairs(root:GetChildren()) do
 		if object:IsA("GuiObject") and object.Visible then
 			local coverage = object.AbsoluteSize / gui.AbsoluteSize
 			local isEmptyLayer = coverage.X > 0.9
@@ -912,7 +1053,7 @@ connect(RunService.PreRender, function()
 		end
 	end
 
-	for _, effect in Lighting:GetChildren() do
+	for _, effect in ipairs(Lighting:GetChildren()) do
 		if effect:IsA("BlurEffect") then
 			effect.Size = 0
 		end
