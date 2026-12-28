@@ -1,0 +1,772 @@
+local Players = game:GetService("Players")
+local Lighting = game:GetService("Lighting")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser = game:GetService("VirtualUser")
+
+local Remotes = ReplicatedStorage:WaitForChild("LarpRemotes")
+local Spin = Remotes:WaitForChild("Spin")
+local Action = Remotes:WaitForChild("Action")
+local Clout = Remotes:WaitForChild("Clout")
+local BattleQ = ReplicatedStorage:WaitForChild("LarpBattleQ")
+
+local SCALE = 1 -- size of the whole menu, so 1.25 is 25% bigger
+local MAX_AMOUNT = "max" -- what gets sent when Max is picked on the Upgrades tab
+
+local UPGRADES = {
+	"Content", "Dropship", "MemeCoin", "Podcast", "NftDrop", "Course", "Exchange",
+	"AiStartup", "VcFund", "JetCharter", "SportsTeam", "SpaceTour", "MoonBase",
+}
+
+-- What Auto insta sends, copied from a real photo and post
+local INSTA_SNAP = {
+	cf = CFrame.new(
+		-34.242420196533203, 4.9612350463867188, 21.993202209472656,
+		-0.99991261959075928, 0, -0.013214713893830776,
+		0, 0.99999988079071045, 2.9802322387695312e-08,
+		0.013214712962508202, 0, -0.99991267919540405
+	),
+	a = 0.66521738538750819,
+}
+local INSTA_POST = { caption = 1, frame = 3 }
+
+-- Changed while the menu is running
+local battleId = "ffa8f9b9" -- replaced by the newest ID the server sends
+local battleState = "idle" -- idle, queue, found or match; assumed idle until the server says otherwise
+local lastQueue = 0
+local hideBattle = false
+local amount: number | string = 1
+local chosen: { [string]: boolean? } = {} -- upgrades picked on the Upgrades tab
+local nudges = 0 -- times Anti AFK has stopped you going idle
+
+-- Menu buttons. isOn() says whether one is lit up, click() runs when it is pressed.
+local hideButton = {
+	name = "Hide",
+	isOn = function()
+		return hideBattle
+	end,
+	click = function()
+		hideBattle = not hideBattle
+	end,
+}
+
+local function amountButton(name, value)
+	return {
+		name = name,
+		isOn = function()
+			return amount == value
+		end,
+		click = function()
+			amount = value
+		end,
+	}
+end
+
+local function allChosen()
+	for _, id in UPGRADES do
+		if not chosen[id] then
+			return false
+		end
+	end
+	return true
+end
+
+local upgradeButtons = {
+	{
+		name = "All",
+		isOn = allChosen,
+		click = function()
+			local choose = not allChosen()
+			for _, id in UPGRADES do
+				chosen[id] = choose or nil
+			end
+		end,
+	},
+}
+for _, id in UPGRADES do
+	table.insert(upgradeButtons, {
+		name = id:gsub("(%l)(%u)", "%1 %2"), -- MoonBase becomes Moon Base
+		isOn = function()
+			return chosen[id] == true
+		end,
+		click = function()
+			chosen[id] = not chosen[id] or nil
+		end,
+	})
+end
+
+-- Each tab lists its features. interval is the starting time in seconds.
+-- min, max and step control the slider. Add enabled = true to start a feature switched on.
+-- keepRunning, if present, keeps a switched-off feature going until it returns false.
+-- cooldown = true stops switching a feature off and on again from running it early.
+-- A feature with an event instead of an interval runs each time the event fires. It has no
+-- slider, and note() gives the text under its name.
+local tabs: { any } = {
+	{
+		name = "Wheel",
+		features = {
+			{
+				name = "Auto spin",
+				interval = 30, min = 1, max = 120, step = 1,
+				run = function()
+					Spin:InvokeServer("Wheel")
+				end,
+			},
+		},
+	},
+	{
+		name = "Battle",
+		features = {
+			{
+				name = "Auto battle",
+				label = "Taps every",
+				interval = 0.1, min = 0.05, max = 0.5, step = 0.01,
+				buttons = { hideButton },
+				keepRunning = function()
+					return battleState ~= "idle"
+				end,
+				run = function()
+					if battleState == "match" then
+						BattleQ:FireServer("tap", battleId)
+					end
+
+					-- Queue and pick are sent at most once a second
+					if os.clock() - lastQueue >= 1 then
+						lastQueue = os.clock()
+						if battleState == "idle" then
+							BattleQ:FireServer("queue")
+						elseif battleState == "found" or battleState == "match" then
+							BattleQ:FireServer("pick", battleId, "watch")
+						end
+					end
+				end,
+			},
+		},
+	},
+	{
+		name = "IPO",
+		features = {
+			{
+				name = "Auto IPO",
+				interval = 10800, min = 5, max = 10800, step = 60, -- 10800 seconds is 3 hours
+				cooldown = true,
+				run = function()
+					Action:FireServer("ipo")
+				end,
+			},
+		},
+	},
+	{
+		name = "Upgrades",
+		features = {
+			{
+				name = "Auto buy",
+				interval = 2, min = 0.5, max = 10, step = 0.5,
+				buttons = { amountButton("1", 1), amountButton("10", 10), amountButton("Max", MAX_AMOUNT) },
+				problem = function()
+					return next(chosen) == nil and "Pick some below"
+				end,
+				run = function()
+					-- Last upgrade first, so Max doesn't spend everything on the cheapest one
+					for index = #UPGRADES, 1, -1 do
+						local id = UPGRADES[index]
+						if chosen[id] then
+							Action:FireServer("invest", id, amount)
+						end
+					end
+				end,
+			},
+		},
+		grid = upgradeButtons,
+	},
+	{
+		name = "Insta",
+		features = {
+			{
+				name = "Auto insta",
+				interval = 90, min = 90, max = 300, step = 5,
+				cooldown = true,
+				run = function()
+					Clout:InvokeServer("snap", INSTA_SNAP)
+					task.wait(1)
+					Clout:InvokeServer("post", INSTA_POST)
+				end,
+			},
+		},
+	},
+	{
+		name = "Anti AFK",
+		features = {
+			{
+				name = "Anti AFK",
+				enabled = true,
+				event = Players.LocalPlayer.Idled, -- fires after 2 minutes without input, the kick is at 20
+				note = function()
+					return nudges == 0 and "Stops the 20 minute idle kick" or "Kept you active " .. nudges .. "x so far"
+				end,
+				run = function()
+					VirtualUser:CaptureController()
+					VirtualUser:ClickButton2(Vector2.zero) -- right click in the corner of the screen
+					nudges += 1
+				end,
+			},
+		},
+	},
+}
+
+local COLORS = {
+	panel = Color3.fromRGB(20, 19, 17),
+	card = Color3.fromRGB(36, 34, 30),
+	track = Color3.fromRGB(68, 63, 54),
+	dim = Color3.fromRGB(122, 115, 101),
+	muted = Color3.fromRGB(168, 160, 146),
+	text = Color3.fromRGB(245, 240, 230),
+	gold = Color3.fromRGB(236, 190, 88),
+	goldDark = Color3.fromRGB(84, 67, 30),
+}
+
+local CARD_BUTTON = {
+	on = { BackgroundColor3 = COLORS.gold, TextColor3 = COLORS.panel },
+	off = { BackgroundColor3 = COLORS.track, TextColor3 = COLORS.text },
+}
+local GRID_BUTTON = {
+	on = { BackgroundColor3 = COLORS.goldDark, TextColor3 = COLORS.gold },
+	off = { BackgroundColor3 = COLORS.card, TextColor3 = COLORS.muted },
+}
+
+-- Layout in pixels. The window resizes to fit the open tab.
+local WIDTH, HEADER, SIDEBAR, PAD = 520, 58, 120, 14
+local TAB, TAB_GAP, CARD, SHORT_CARD, CARD_GAP = 42, 6, 88, 68, 10
+
+-- Helpers
+local connections = {}
+
+local function connect(signal, callback)
+	table.insert(connections, signal:Connect(callback))
+end
+
+local function create(class, parent, props)
+	local object = Instance.new(class)
+	if object:IsA("GuiObject") then
+		object.BorderSizePixel = 0
+	end
+	for key, value in props do
+		object[key] = value
+	end
+	object.Parent = parent
+	return object
+end
+
+local function createLabel(parent, props)
+	props.BackgroundTransparency = 1
+	props.Font = props.Font or Enum.Font.BuilderSansMedium
+	props.TextColor3 = props.TextColor3 or COLORS.text
+	props.TextXAlignment = props.TextXAlignment or Enum.TextXAlignment.Left
+	return create("TextLabel", parent, props)
+end
+
+local function createButton(parent, props)
+	props.AutoButtonColor = false
+	props.Text = props.Text or ""
+	return create("TextButton", parent, props)
+end
+
+local function roundCorners(object, radius)
+	create("UICorner", object, { CornerRadius = UDim.new(0, radius) })
+end
+
+local function tween(object, goal)
+	TweenService:Create(object, TweenInfo.new(0.18, Enum.EasingStyle.Quad), goal):Play()
+end
+
+-- Adds a group of menu buttons. place(index) returns the position and size of each one.
+local function addButtons(parent, items, style, place)
+	local objects = {}
+
+	local function refresh()
+		for index, item in items do
+			tween(objects[index], item.isOn() and style.on or style.off)
+		end
+	end
+
+	for index, item in items do
+		local position, size = place(index)
+		objects[index] = createButton(parent, {
+			Font = Enum.Font.BuilderSansMedium,
+			Position = position,
+			Size = size,
+			Text = item.name,
+			TextSize = 16,
+		})
+		roundCorners(objects[index], 8)
+		objects[index].Activated:Connect(function()
+			item.click()
+			refresh()
+		end)
+	end
+
+	refresh()
+end
+
+-- Dragging, shared by the title bar and the sliders
+local dragInput, dragMove
+
+-- begin(position) runs on press and returns the function to call as the mouse or finger moves
+local function onDrag(button, begin)
+	button.InputBegan:Connect(function(input)
+		local isPress = input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch
+		if isPress and input.UserInputState == Enum.UserInputState.Begin then
+			dragInput = input
+			dragMove = begin(input.Position)
+		end
+	end)
+end
+
+connect(UserInputService.InputChanged, function(input)
+	if dragMove and (input == dragInput or input.UserInputType == Enum.UserInputType.MouseMovement) then
+		dragMove(input.Position)
+	end
+end)
+
+connect(UserInputService.InputEnded, function(input)
+	if input == dragInput or input.UserInputType == Enum.UserInputType.MouseButton1 then
+		dragInput, dragMove = nil, nil
+	end
+end)
+
+-- Window
+local playerGui = Players.LocalPlayer:WaitForChild("PlayerGui")
+local oldMenu = playerGui:FindFirstChild("AutoLarpMenu")
+if oldMenu then
+	oldMenu:Destroy()
+end
+
+local gui = create("ScreenGui", playerGui, {
+	Name = "AutoLarpMenu",
+	DisplayOrder = 100,
+	ResetOnSpawn = false,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+})
+gui.Destroying:Connect(function()
+	for _, connection in connections do
+		connection:Disconnect()
+	end
+end)
+
+local panel = create("Frame", gui, {
+	Active = true,
+	BackgroundColor3 = COLORS.panel,
+	ClipsDescendants = true,
+	Position = UDim2.new(0, 24, 0.5, -180 * SCALE),
+	Size = UDim2.fromOffset(WIDTH, HEADER), -- selectTab opens it to full height
+})
+create("UIScale", panel, { Scale = SCALE })
+roundCorners(panel, 18)
+local edge = create("UIStroke", panel, { Color = Color3.new(1, 1, 1), Thickness = 1.5 })
+create("UIGradient", edge, { Color = ColorSequence.new(COLORS.gold, COLORS.track), Rotation = 90 })
+
+local header = createButton(panel, {
+	BackgroundTransparency = 1,
+	Size = UDim2.new(1, 0, 0, HEADER),
+})
+createLabel(header, {
+	Font = Enum.Font.BuilderSansBold,
+	Position = UDim2.fromOffset(PAD + 14, 0),
+	Size = UDim2.new(0.5, 0, 1, 0),
+	Text = "Auto Larp",
+	TextSize = 25,
+})
+local status = createLabel(header, {
+	Position = UDim2.fromScale(0.5, 0),
+	Size = UDim2.new(0.5, -56, 1, 0),
+	TextColor3 = COLORS.muted,
+	TextSize = 17,
+	TextXAlignment = Enum.TextXAlignment.Right,
+})
+local collapse = createButton(header, {
+	BackgroundTransparency = 1,
+	Font = Enum.Font.BuilderSansBold,
+	Position = UDim2.new(1, -50, 0, 0),
+	Size = UDim2.new(0, 40, 1, 0),
+	Text = "-",
+	TextColor3 = COLORS.muted,
+	TextSize = 30,
+})
+
+onDrag(header, function(startPosition)
+	local origin = panel.Position
+	return function(position)
+		local delta = position - startPosition
+		panel.Position = origin + UDim2.fromOffset(delta.X, delta.Y)
+	end
+end)
+
+local collapsed = false
+local openHeight = HEADER -- set by selectTab
+
+local function resize()
+	tween(panel, { Size = UDim2.fromOffset(WIDTH, collapsed and HEADER or openHeight) })
+end
+
+collapse.Activated:Connect(function()
+	collapsed = not collapsed
+	collapse.Text = collapsed and "+" or "-"
+	resize()
+end)
+
+-- Shows what is running in the title bar and as a gold dot on each tab
+local function updateRunning()
+	local total = 0
+	for _, tab in tabs do
+		local running = 0
+		for _, feature in tab.features do
+			if feature.enabled then
+				running += 1
+			end
+		end
+		tab.dot.Visible = running > 0
+		total += running
+	end
+	status.Text = total == 0 and "All off" or total .. " on"
+end
+
+-- Cards
+local function addCard(page, row, feature)
+	feature.lastRun = -math.huge
+
+	local card = create("Frame", page, {
+		BackgroundColor3 = COLORS.card,
+		Position = UDim2.fromOffset(0, (row - 1) * (CARD + CARD_GAP)),
+		Size = UDim2.new(1, 0, 0, feature.interval and CARD or SHORT_CARD),
+	})
+	roundCorners(card, 10)
+
+	local name = createLabel(card, {
+		Position = UDim2.fromOffset(16, 11),
+		Size = UDim2.new(1, -100, 0, 24),
+		Text = feature.name,
+		TextSize = 20,
+	})
+	local timing = createLabel(card, {
+		Position = UDim2.fromOffset(16, 37),
+		Size = UDim2.new(1, -32, 0, 20),
+		TextColor3 = COLORS.muted,
+		TextSize = 16,
+	})
+
+	local switch = createButton(card, {
+		Position = UDim2.new(1, -68, 0, 10),
+		Size = UDim2.fromOffset(52, 28),
+	})
+	roundCorners(switch, 14)
+	local switchKnob = create("Frame", switch, {
+		Position = UDim2.fromOffset(3, 3),
+		Size = UDim2.fromOffset(22, 22),
+	})
+	roundCorners(switchKnob, 11)
+
+	if feature.buttons then
+		local count = #feature.buttons
+		addButtons(card, feature.buttons, CARD_BUTTON, function(index)
+			return UDim2.new(1, -76 - (count - index + 1) * 52, 0, 10), UDim2.fromOffset(48, 28)
+		end)
+	end
+
+	local slider = createButton(card, {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(7, 57),
+		Size = UDim2.new(1, -14, 0, 28),
+		Visible = feature.interval ~= nil,
+	})
+	local track = create("Frame", slider, {
+		BackgroundColor3 = COLORS.track,
+		Position = UDim2.new(0, 9, 0.5, -3),
+		Size = UDim2.new(1, -18, 0, 6),
+	})
+	roundCorners(track, 3)
+	local fill = create("Frame", track, {})
+	roundCorners(fill, 3)
+	local knob = create("Frame", track, {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Size = UDim2.fromOffset(18, 18),
+	})
+	roundCorners(knob, 9)
+
+	-- Sliders that go up to an hour or more show times like 2h 59m instead of 10740s
+	local function formatTime(seconds)
+		if feature.max < 3600 or seconds < 60 then
+			return string.format("%gs", seconds)
+		end
+		local minutes = math.floor(seconds / 60)
+		local text = minutes < 60 and string.format("%dm %ds", minutes, seconds % 60)
+			or string.format("%dh %dm", math.floor(minutes / 60), minutes % 60)
+		return (text:gsub(" 0%a$", "")) -- 3h 0m becomes 3h
+	end
+
+	function feature.showTiming()
+		if feature.note then
+			timing.Text = feature.note()
+			return
+		end
+
+		local text = (feature.label or "Every") .. " " .. formatTime(feature.interval)
+		if feature.finishing then
+			text = "Stopping after this match"
+		elseif feature.enabled then
+			local problem = feature.problem and feature.problem()
+			if problem then
+				text = problem
+			elseif feature.interval >= 5 then -- faster timers would only flicker
+				local left = feature.lastRun + feature.interval - os.clock()
+				text ..= ", next in " .. formatTime(math.max(0, math.ceil(left)))
+			end
+		end
+		timing.Text = text
+	end
+
+	local function showSlider()
+		local alpha = (feature.interval - feature.min) / (feature.max - feature.min)
+		fill.Size = UDim2.fromScale(alpha, 1)
+		knob.Position = UDim2.fromScale(alpha, 0.5)
+	end
+
+	local function showEnabled()
+		local on = feature.enabled
+		tween(name, { TextColor3 = on and COLORS.text or COLORS.muted })
+		tween(switch, { BackgroundColor3 = on and COLORS.gold or COLORS.track })
+		tween(switchKnob, {
+			BackgroundColor3 = on and COLORS.panel or COLORS.muted,
+			Position = UDim2.fromOffset(on and 27 or 3, 3),
+		})
+		tween(fill, { BackgroundColor3 = on and COLORS.gold or COLORS.dim })
+		tween(knob, { BackgroundColor3 = on and COLORS.text or COLORS.dim })
+	end
+
+	switch.Activated:Connect(function()
+		feature.enabled = not feature.enabled
+		feature.finishing = not feature.enabled and feature.keepRunning ~= nil
+		if not feature.cooldown then
+			feature.lastRun = -math.huge -- run straight away when switched on
+		end
+		showEnabled()
+		updateRunning()
+	end)
+
+	onDrag(slider, function(startPosition)
+		local function move(position)
+			local alpha = math.clamp((position.X - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
+			local seconds = feature.min + alpha * (feature.max - feature.min)
+			local snapped = math.round(seconds / feature.step) * feature.step
+			feature.interval = math.clamp(snapped, feature.min, feature.max)
+			showSlider()
+		end
+		move(startPosition)
+		return move
+	end)
+
+	if feature.interval then
+		showSlider()
+	else
+		connect(feature.event, function()
+			if feature.enabled then
+				feature.run()
+			end
+		end)
+	end
+	showEnabled()
+	feature.showTiming()
+end
+
+-- Tabs and their pages
+local pages = {}
+
+-- Height of a page's content, but never shorter than the list of tabs
+local function pageHeight(page)
+	local height = #tabs * (TAB + TAB_GAP) - TAB_GAP
+	for _, object in page:GetChildren() do
+		height = math.max(height, object.Position.Y.Offset + object.Size.Y.Offset)
+	end
+	return height
+end
+
+local function selectTab(selected)
+	for _, tab in tabs do
+		local isSelected = tab == selected
+		pages[tab.name].Visible = isSelected
+		tween(tab.button, {
+			BackgroundTransparency = isSelected and 0 or 1,
+			TextColor3 = isSelected and COLORS.text or COLORS.muted,
+		})
+	end
+	openHeight = HEADER + pageHeight(pages[selected.name]) + PAD
+	resize()
+end
+
+for index, tab in tabs do
+	tab.button = createButton(panel, {
+		BackgroundColor3 = COLORS.card,
+		BackgroundTransparency = 1,
+		Font = Enum.Font.BuilderSansMedium,
+		Position = UDim2.fromOffset(PAD, HEADER + (index - 1) * (TAB + TAB_GAP)),
+		Size = UDim2.fromOffset(SIDEBAR, TAB),
+		Text = tab.name,
+		TextColor3 = COLORS.muted,
+		TextSize = 19,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	})
+	roundCorners(tab.button, 8)
+	create("UIPadding", tab.button, { PaddingLeft = UDim.new(0, 14), PaddingRight = UDim.new(0, 14) })
+
+	tab.dot = create("Frame", tab.button, {
+		AnchorPoint = Vector2.new(1, 0.5),
+		BackgroundColor3 = COLORS.gold,
+		Position = UDim2.fromScale(1, 0.5),
+		Size = UDim2.fromOffset(8, 8),
+	})
+	roundCorners(tab.dot, 4)
+
+	local page = create("Frame", panel, {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(SIDEBAR + PAD * 2, HEADER),
+		Size = UDim2.new(1, -(SIDEBAR + PAD * 3), 0, 0),
+		Visible = false,
+	})
+	pages[tab.name] = page
+
+	for row, feature in tab.features do
+		addCard(page, row, feature)
+	end
+
+	-- Optional grid of buttons under the cards, three across
+	if tab.grid then
+		local top = #tab.features * (CARD + CARD_GAP)
+		addButtons(page, tab.grid, GRID_BUTTON, function(cell)
+			local column = (cell - 1) % 3
+			local line = math.floor((cell - 1) / 3)
+			return UDim2.fromOffset(column * 122, top + line * 42), UDim2.fromOffset(114, 34)
+		end)
+	end
+
+	tab.button.Activated:Connect(function()
+		selectTab(tab)
+	end)
+end
+
+-- Block under the Auto battle card with the current state and battle ID
+local stateBlock = create("Frame", pages.Battle, {
+	BackgroundColor3 = COLORS.card,
+	Position = UDim2.fromOffset(0, CARD + CARD_GAP),
+	Size = UDim2.new(1, 0, 0, 44),
+})
+roundCorners(stateBlock, 10)
+createLabel(stateBlock, {
+	Position = UDim2.fromOffset(16, 0),
+	Size = UDim2.new(0, 50, 1, 0),
+	Text = "State",
+	TextColor3 = COLORS.muted,
+	TextSize = 16,
+})
+local stateLabel = createLabel(stateBlock, {
+	Font = Enum.Font.BuilderSansBold,
+	Position = UDim2.fromOffset(66, 0),
+	Size = UDim2.new(0.5, -66, 1, 0),
+	TextSize = 20,
+})
+local idLabel = createLabel(stateBlock, {
+	Position = UDim2.fromScale(0.5, 0),
+	Size = UDim2.new(0.5, -16, 1, 0),
+	TextColor3 = COLORS.muted,
+	TextSize = 16,
+	TextXAlignment = Enum.TextXAlignment.Right,
+})
+
+local function showBattle()
+	stateLabel.Text = (battleState:gsub("^%l", string.upper)) -- match becomes Match
+	stateLabel.TextColor3 = battleState == "match" and COLORS.gold or COLORS.text
+	idLabel.Text = "Battle ID " .. battleId
+end
+
+showBattle()
+selectTab(tabs[1])
+updateRunning()
+
+-- Search everything the server sends for an 8-character battle ID
+local function findBattleId(value)
+	if type(value) == "string" and #value == 8 and value:match("^%x+$") then
+		return value
+	elseif type(value) == "table" then
+		for _, item in value do
+			local id = findBattleId(item)
+			if id then
+				return id
+			end
+		end
+	end
+	return nil
+end
+
+connect(BattleQ.OnClientEvent, function(...)
+	local data = ...
+	if type(data) == "table" and type(data.state) == "string" and data.state ~= battleState then
+		battleState = data.state
+		lastQueue = 0 -- act on the new state right away
+	end
+	battleId = findBattleId({ ... }) or battleId
+	showBattle()
+end)
+
+-- Run whatever is due and either switched on or still finishing
+connect(RunService.Heartbeat, function()
+	local now = os.clock()
+	for _, tab in tabs do
+		for _, feature in tab.features do
+			if feature.finishing and not feature.keepRunning() then
+				feature.finishing = false
+			end
+			local active = feature.enabled or feature.finishing
+			if active and feature.interval and now - feature.lastRun >= feature.interval then
+				feature.lastRun = now
+				task.spawn(feature.run)
+			end
+			feature.showTiming()
+		end
+	end
+end)
+
+-- While Hide is ticked, keep the battle screen hidden, along with any blur or empty
+-- full-screen layer behind it. Nothing is turned back on here: the game shows the
+-- battle screen again itself when the next match starts.
+connect(RunService.PreRender, function()
+	if not hideBattle then
+		return
+	end
+
+	local hud = playerGui:FindFirstChild("LarpHUD")
+	local root = hud and hud:FindFirstChild("Root")
+	if not root then
+		return
+	end
+
+	for _, object in root:GetChildren() do
+		if object:IsA("GuiObject") and object.Visible then
+			local coverage = object.AbsoluteSize / gui.AbsoluteSize
+			local isEmptyLayer = coverage.X > 0.9
+				and coverage.Y > 0.9
+				and object.BackgroundTransparency < 1
+				and not object:FindFirstChildWhichIsA("GuiObject")
+
+			if object.Name == "LarpBattle" or isEmptyLayer then
+				object.Visible = false
+			end
+		end
+	end
+
+	for _, effect in Lighting:GetChildren() do
+		if effect:IsA("BlurEffect") then
+			effect.Size = 0
+		end
+	end
+end)
