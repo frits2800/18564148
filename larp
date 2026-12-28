@@ -1,24 +1,11 @@
--- Panda Auth - PUSL-V4
-
 local PUSL = loadstring(game:HttpGet("https://secure.pandauth.com/pv4/lib"))()
 if not PUSL or type(PUSL.configure) ~= "function" then
-    return warn("[Panda] Library failed to initialize.")
+	return warn("[Panda] Library failed to initialize.")
 end
 
 PUSL.configure({
-    serviceId = "larptomillionaire",
+	serviceId = "larptomillionaire",
 })
-
-local key = "USER_KEY_HERE" -- replace with your own key input
-local result = PUSL.validate(key)
-
-if not result.success then
-    warn("[Panda] Get a key: " .. PUSL.getKeyUrl())
-    return
-end
-
-print("[Panda] Authenticated. Premium:", result.isPremium)
-
 
 local Players = game:GetService("Players")
 local Lighting = game:GetService("Lighting")
@@ -36,6 +23,7 @@ local BattleQ = ReplicatedStorage:WaitForChild("LarpBattleQ")
 
 local SCALE = 1 -- size of the whole menu, so 1.25 is 25% bigger
 local MAX_AMOUNT = "max" -- what gets sent when Max is picked on the Upgrades tab
+local KEY_FILE = "AutoLarpKey.txt" -- a working key is saved here, in the executor's workspace folder
 
 local UPGRADES = {
 	"Content", "Dropship", "MemeCoin", "Podcast", "NftDrop", "Course", "Exchange",
@@ -247,6 +235,7 @@ local COLORS = {
 	text = Color3.fromRGB(245, 240, 230),
 	gold = Color3.fromRGB(236, 190, 88),
 	goldDark = Color3.fromRGB(84, 67, 30),
+	red = Color3.fromRGB(235, 115, 95),
 }
 
 local CARD_BUTTON = {
@@ -378,29 +367,183 @@ gui.Destroying:Connect(function()
 	end
 end)
 
-local panel = create("Frame", gui, {
-	Active = true,
-	BackgroundColor3 = COLORS.panel,
-	ClipsDescendants = true,
+-- Draggable window with the title and one button in the top right corner.
+-- Used by the key screen and the menu.
+local function createWindow(props, cornerText)
+	props.Active = true
+	props.BackgroundColor3 = COLORS.panel
+	props.ClipsDescendants = true
+	local window = create("Frame", gui, props)
+	create("UIScale", window, { Scale = SCALE })
+	roundCorners(window, 18)
+	local edge = create("UIStroke", window, { Color = Color3.new(1, 1, 1), Thickness = 1.5 })
+	create("UIGradient", edge, { Color = ColorSequence.new(COLORS.gold, COLORS.track), Rotation = 90 })
+
+	local header = createButton(window, {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, HEADER),
+	})
+	createLabel(header, {
+		Font = Enum.Font.BuilderSansBold,
+		Position = UDim2.fromOffset(PAD + 14, 0),
+		Size = UDim2.new(0.5, 0, 1, 0),
+		Text = "Auto Larp",
+		TextSize = 25,
+	})
+	local corner = createButton(header, {
+		BackgroundTransparency = 1,
+		Font = Enum.Font.BuilderSansBold,
+		Position = UDim2.new(1, -50, 0, 0),
+		Size = UDim2.new(0, 40, 1, 0),
+		Text = cornerText,
+		TextColor3 = COLORS.muted,
+		TextSize = 30,
+	})
+
+	onDrag(header, function(startPosition)
+		local origin = window.Position
+		return function(position)
+			local delta = position - startPosition
+			window.Position = origin + UDim2.fromOffset(delta.X, delta.Y)
+		end
+	end)
+
+	return window, header, corner
+end
+
+-- Key screen
+local KEY_PROBLEMS = {
+	INVALID_KEY = "That key is wrong or has expired",
+	RATE_LIMITED = "Too many tries, wait a few seconds",
+	NO_HTTP = "Your executor doesn't support web requests",
+}
+
+-- Waits here until Panda accepts a key. Returns true once it does, or false if the screen is closed.
+local function unlock()
+	local window, _, close = createWindow({
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(400, 216),
+	}, "x")
+	local message = createLabel(window, {
+		Position = UDim2.fromOffset(28, 54),
+		Size = UDim2.new(1, -56, 0, 22),
+		TextSize = 16,
+	})
+	local box = create("TextBox", window, {
+		BackgroundColor3 = COLORS.card,
+		ClearTextOnFocus = false,
+		ClipsDescendants = true,
+		Font = Enum.Font.BuilderSansMedium,
+		PlaceholderColor3 = COLORS.dim,
+		PlaceholderText = "Paste your key here",
+		Position = UDim2.fromOffset(28, 90),
+		Size = UDim2.new(1, -56, 0, 44),
+		Text = isfile and isfile(KEY_FILE) and readfile(KEY_FILE) or "",
+		TextColor3 = COLORS.text,
+		TextSize = 17,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	})
+	roundCorners(box, 10)
+	create("UIPadding", box, { PaddingLeft = UDim.new(0, 14), PaddingRight = UDim.new(0, 14) })
+
+	local function addButton(text, x, style)
+		local button = createButton(window, {
+			BackgroundColor3 = style.BackgroundColor3,
+			Font = Enum.Font.BuilderSansMedium,
+			Position = UDim2.fromOffset(x, 146),
+			Size = UDim2.fromOffset(166, 42),
+			Text = text,
+			TextColor3 = style.TextColor3,
+			TextSize = 18,
+		})
+		roundCorners(button, 10)
+		return button
+	end
+	local getKey = addButton("Get key", 28, CARD_BUTTON.off)
+	local enter = addButton("Continue", 206, CARD_BUTTON.on)
+
+	local unlocked -- true once a key works, false if the screen is closed
+	local checking = false
+
+	local function say(text, color)
+		message.Text = text
+		message.TextColor3 = color or COLORS.muted
+	end
+
+	local function submit()
+		local key = box.Text:match("^%s*(.-)%s*$") -- drop spaces picked up while copying
+		if checking then
+			return
+		elseif key == "" then
+			say("Paste your key in the box first")
+			return
+		end
+
+		checking = true
+		say("Checking your key...")
+		local ok, result = pcall(PUSL.validate, key)
+		checking = false
+
+		if ok and result.success then
+			print("[Panda] Authenticated. Premium:", result.isPremium)
+			unlocked = true
+			if writefile then
+				writefile(KEY_FILE, key)
+			end
+			return
+		end
+
+		local reason = ok and (result.reason or result.error) or result
+		warn("[Panda] Key check failed: " .. tostring(reason))
+		say(KEY_PROBLEMS[reason] or "Couldn't check your key, try again soon", COLORS.red)
+		if reason == "INVALID_KEY" then
+			box.Text = "" -- any other problem can pass, so then the key stays for another try
+		end
+	end
+
+	getKey.Activated:Connect(function()
+		local copy = setclipboard or toclipboard
+		if copy then
+			copy(PUSL.getKeyUrl())
+			say("Link copied, open it in your browser", COLORS.gold)
+		else
+			box.Text = PUSL.getKeyUrl()
+			say("Copy this link into your browser")
+		end
+	end)
+	enter.Activated:Connect(submit)
+	box.FocusLost:Connect(function(enterPressed)
+		if enterPressed then
+			submit()
+		end
+	end)
+	close.Activated:Connect(function()
+		unlocked = false
+	end)
+
+	say("Enter your key to open the menu")
+	if box.Text ~= "" then
+		task.spawn(submit) -- try the key saved last time
+	end
+
+	while unlocked == nil and gui.Parent do
+		task.wait()
+	end
+	window:Destroy()
+	return unlocked
+end
+
+if not unlock() then
+	gui:Destroy()
+	return
+end
+
+-- Menu
+local panel, header, collapse = createWindow({
 	Position = UDim2.new(0, 24, 0.5, -180 * SCALE),
 	Size = UDim2.fromOffset(WIDTH, HEADER), -- selectTab opens it to full height
-})
-create("UIScale", panel, { Scale = SCALE })
-roundCorners(panel, 18)
-local edge = create("UIStroke", panel, { Color = Color3.new(1, 1, 1), Thickness = 1.5 })
-create("UIGradient", edge, { Color = ColorSequence.new(COLORS.gold, COLORS.track), Rotation = 90 })
-
-local header = createButton(panel, {
-	BackgroundTransparency = 1,
-	Size = UDim2.new(1, 0, 0, HEADER),
-})
-createLabel(header, {
-	Font = Enum.Font.BuilderSansBold,
-	Position = UDim2.fromOffset(PAD + 14, 0),
-	Size = UDim2.new(0.5, 0, 1, 0),
-	Text = "Auto Larp",
-	TextSize = 25,
-})
+}, "-")
 local status = createLabel(header, {
 	Position = UDim2.fromScale(0.5, 0),
 	Size = UDim2.new(0.5, -56, 1, 0),
@@ -408,23 +551,6 @@ local status = createLabel(header, {
 	TextSize = 17,
 	TextXAlignment = Enum.TextXAlignment.Right,
 })
-local collapse = createButton(header, {
-	BackgroundTransparency = 1,
-	Font = Enum.Font.BuilderSansBold,
-	Position = UDim2.new(1, -50, 0, 0),
-	Size = UDim2.new(0, 40, 1, 0),
-	Text = "-",
-	TextColor3 = COLORS.muted,
-	TextSize = 30,
-})
-
-onDrag(header, function(startPosition)
-	local origin = panel.Position
-	return function(position)
-		local delta = position - startPosition
-		panel.Position = origin + UDim2.fromOffset(delta.X, delta.Y)
-	end
-end)
 
 local collapsed = false
 local openHeight = HEADER -- set by selectTab
